@@ -6,9 +6,9 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-14   # Apple Silicon runner
+    runs-on: macos-latest   # Apple Silicon runner
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: "Configure (Universal - Apple Silicon + Intel)"
         run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - name: Build AU + VST3
@@ -21,7 +21,7 @@ jobs:
           mkdir -p ../../../out
           ditto -c -k --keepParent "AU/Vapor Keys.component" "../../../out/VaporKeys-AU-mac.zip"
           ditto -c -k --keepParent "VST3/Vapor Keys.vst3" "../../../out/VaporKeys-VST3-mac.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: VaporKeys-macOS
           path: out/
@@ -29,10 +29,10 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cmake -B build
       - run: cmake --build build --config Release --target VaporKeys_VST3 --parallel 4
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: VaporKeys-Windows
           path: build/VaporKeys_artefacts/Release/VST3/
