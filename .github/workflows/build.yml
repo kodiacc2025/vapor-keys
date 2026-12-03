@@ -1,0 +1,38 @@
+name: Build Vapor Keys
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-14   # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Universal: Apple Silicon + Intel)
+        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build AU + VST3
+        run: cmake --build build --config Release --target VaporKeys_AU VaporKeys_VST3 -- -quiet
+      - name: Ad-hoc sign + package
+        run: |
+          cd build/VaporKeys_artefacts/Release
+          codesign --force --deep -s - "AU/Vapor Keys.component"
+          codesign --force --deep -s - "VST3/Vapor Keys.vst3"
+          mkdir -p ../../../out
+          ditto -c -k --keepParent "AU/Vapor Keys.component" "../../../out/VaporKeys-AU-mac.zip"
+          ditto -c -k --keepParent "VST3/Vapor Keys.vst3" "../../../out/VaporKeys-VST3-mac.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VaporKeys-macOS
+          path: out/
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release --target VaporKeys_VST3 --parallel 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VaporKeys-Windows
+          path: build/VaporKeys_artefacts/Release/VST3/
