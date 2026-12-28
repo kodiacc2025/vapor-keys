@@ -155,10 +155,57 @@ int main()
         juce::AudioBuffer<float> out (2, (int) r.L.size());
         const float norm = 0.89f / std::max (peak, 1e-6f);
         for (int i = 0; i < out.getNumSamples(); ++i) { out.setSample (0, i, r.L[(size_t) i] * norm); out.setSample (1, i, r.R[(size_t) i] * norm); }
-        juce::File f ("/home/user/VaporKeys/dist/VaporKeys-Demo.wav"); f.getParentDirectory().createDirectory(); f.deleteFile();
+        juce::File f ("/home/user/vapor-keys-out/VaporKeys-Demo.wav"); f.getParentDirectory().createDirectory(); f.deleteFile();
         juce::WavAudioFormat wav;
         if (auto w = std::unique_ptr<juce::AudioFormatWriter> (wav.createWriterFor (new juce::FileOutputStream (f), sr, 2, 24, {}, 0)))
             w->writeFromAudioSampleBuffer (out, 0, out.getNumSamples());
+    }
+
+    // ---------- auto-play player: timing, patterns, stop
+    {
+        VaporKeysProcessor p; p.setPlayConfigDetails (0, 2, sr, block);
+        auto set = [&] (const char* id, float v) { auto* pr = p.apvts.getParameter (id); pr->setValueNotifyingHost (pr->convertTo0to1 (v)); };
+        set ("tempo", 120.0f); set ("strum", 0.0f); set ("chordlen", 1.0f); set ("loop", 0.0f);
+        p.prepareToPlay (sr, block);
+        for (int pattern = 0; pattern < 6; ++pattern)
+        {
+            set ("pattern", (float) pattern); set ("play", 1.0f);
+            Runner r { p, sr, block };
+            r.run (8.2);
+            set ("play", 0.0f);
+            r.run (0.1);
+            int ons = 0, offs = 0; std::vector<int> firstOnsPerBar (5, -1);
+            std::array<int, 128> held {}; int stuck = 0;
+            for (const auto meta : r.lastOut)
+            {
+                auto m = meta.getMessage();
+                if (m.isNoteOn()) { ++ons; ++held[(size_t) m.getNoteNumber()]; const int bar = meta.samplePosition / (int) (sr * 2.0); if (bar < 5 && firstOnsPerBar[(size_t) bar] < 0) firstOnsPerBar[(size_t) bar] = meta.samplePosition - bar * (int) (sr * 2.0); }
+                if (m.isNoteOff()) { ++offs; held[(size_t) m.getNoteNumber()] = 0; }
+            }
+            for (int k : held) stuck += k > 0;
+            bool finite = true; float peak = 0;
+            for (auto x : r.L) { if (! std::isfinite (x)) finite = false; peak = std::max (peak, std::abs (x)); }
+            std::printf ("pattern %d: %3d note-ons, %3d offs, bar starts at samples %d/%d/%d/%d, stuck=%d, peak=%.2f finite=%s, playingSlot after stop=%d\n",
+                         pattern, ons, offs, firstOnsPerBar[0], firstOnsPerBar[1], firstOnsPerBar[2], firstOnsPerBar[3], stuck, peak, finite ? "yes" : "NO", p.playingSlot.load());
+            if (stuck > 0 || ! finite || ons < 4 || p.playingSlot.load() != -1) ++failures;
+            for (int b = 1; b < 4; ++b) if (firstOnsPerBar[(size_t) b] > 2) ++failures;   // chord change exactly on the bar
+            r.run (1.0);
+        }
+        // demo of the player: Ballad, 4 slots, 80 BPM
+        set ("tempo", 80.0f); set ("strum", 8.0f); set ("pattern", 5.0f); set ("play", 1.0f);
+        Runner r { p, sr, block };
+        r.run (4 * 4 * 60.0 / 80.0 * 2 + 0.2);
+        set ("play", 0.0f);
+        r.run (3.0);
+        float peak = 0; for (size_t i = 0; i < r.L.size(); ++i) peak = std::max ({ peak, std::abs (r.L[i]), std::abs (r.R[i]) });
+        juce::AudioBuffer<float> out (2, (int) r.L.size());
+        const float norm = 0.89f / std::max (peak, 1e-6f);
+        for (int i = 0; i < out.getNumSamples(); ++i) { out.setSample (0, i, r.L[(size_t) i] * norm); out.setSample (1, i, r.R[(size_t) i] * norm); }
+        juce::File f ("/home/user/vapor-keys-out/VaporKeys-AutoPlay-Demo.wav"); f.getParentDirectory().createDirectory(); f.deleteFile();
+        juce::WavAudioFormat wav;
+        if (auto w = std::unique_ptr<juce::AudioFormatWriter> (wav.createWriterFor (new juce::FileOutputStream (f), sr, 2, 24, {}, 0)))
+            w->writeFromAudioSampleBuffer (out, 0, out.getNumSamples());
+        std::printf ("autoplay demo written, peak %.2f\n", peak);
     }
 
     // ---------- UI screenshot
@@ -169,11 +216,11 @@ int main()
         p.setSlot (2, s); p.selectedSlot = 2;
         p.apvts.getParameter ("key")->setValueNotifyingHost (p.apvts.getParameter ("key")->convertTo0to1 (4.0f)); // E
         std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
-        p.uiChordOn (s, 0.8f, false);
+        p.apvts.getParameter ("play")->setValueNotifyingHost (1.0f);
         juce::AudioBuffer<float> b (2, block); juce::MidiBuffer m;
-        for (int k = 0; k < 20; ++k) { p.processBlock (b, m); m.clear(); juce::MessageManager::getInstance()->runDispatchLoopUntil (20); }
+        for (int k = 0; k < 140; ++k) { p.processBlock (b, m); m.clear(); juce::MessageManager::getInstance()->runDispatchLoopUntil (20); }
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
-        juce::File f ("/home/user/VaporKeys/screenshot.png"); f.deleteFile();
+        juce::File f ("/home/user/vapor-keys-out/screenshot.png"); f.getParentDirectory().createDirectory(); f.deleteFile();
         juce::FileOutputStream os (f); juce::PNGImageFormat().writeImageToStream (img, os);
         juce::Image im (juce::Image::ARGB, ed->getWidth(), ed->getHeight(), true);
         auto t0 = juce::Time::getMillisecondCounterHiRes();

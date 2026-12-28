@@ -24,6 +24,18 @@ APVTS::ParameterLayout VaporKeysProcessor::createLayout()
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "key", 1 }, "Key",
         StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0));
     p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "trigger", 1 }, "Chord Trigger", true));
+
+    // auto-play
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "play", 1 }, "Play", false));
+    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "sync", 1 }, "Host Sync", true));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "tempo", 1 }, "Tempo", NormalisableRange<float> (50.0f, 180.0f, 1.0f), 90.0f,
+        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " BPM"; })));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "pattern", 1 }, "Pattern",
+        StringArray { "Hold", "Pulse", "8ths", "Arp Up", "Arp Up/Down", "Ballad" }, 5));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "chordlen", 1 }, "Chord Length",
+        StringArray { "2 Beats", "1 Bar", "2 Bars" }, 1));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "loop", 1 }, "Loop",
+        StringArray { "4 Slots", "8 Slots" }, 0));
     return { p.begin(), p.end() };
 }
 
@@ -36,6 +48,9 @@ VaporKeysProcessor::VaporKeysProcessor()
     pUnison = apvts.getRawParameterValue ("unison"); pWidth   = apvts.getRawParameterValue ("width");
     pRoom = apvts.getRawParameterValue ("room");     pStrum   = apvts.getRawParameterValue ("strum");
     pVolume = apvts.getRawParameterValue ("volume"); pTrigger = apvts.getRawParameterValue ("trigger");
+    pPlay = apvts.getRawParameterValue ("play");     pSync = apvts.getRawParameterValue ("sync");
+    pTempo = apvts.getRawParameterValue ("tempo");   pPattern = apvts.getRawParameterValue ("pattern");
+    pChordLen = apvts.getRawParameterValue ("chordlen"); pLoop = apvts.getRawParameterValue ("loop");
 
     // default progression: Am F C G Dm Am Em G (in C)
     const std::array<std::pair<int, bool>, numSlots> def { { { 9, true }, { 5, false }, { 0, false }, { 7, false },
@@ -68,6 +83,8 @@ void VaporKeysProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     chordRefCount.fill (0);
     keyState.fill (false);
     previousUpper = {};
+    numPlayerEvents = 0; playerHeld.fill (0); playerRunning = false; playerChordSlot = -1;
+    playingSlot.store (-1);
     juce::ignoreUnused (samplesPerBlock);
 }
 
@@ -82,6 +99,198 @@ void VaporKeysProcessor::uiChordOff()
 {
     const auto scope = fifo.write (1);
     if (scope.blockSize1 > 0) commands[(size_t) scope.startIndex1] = { CmdChordOff, 0, 0.0f, false };
+}
+
+void VaporKeysProcessor::uiNoteOn (int note)
+{
+    const auto scope = fifo.write (1);
+    if (scope.blockSize1 > 0) commands[(size_t) scope.startIndex1] = { CmdNoteOn, (uint32_t) note, 0.75f, false };
+}
+
+void VaporKeysProcessor::uiNoteOff (int note)
+{
+    const auto scope = fifo.write (1);
+    if (scope.blockSize1 > 0) commands[(size_t) scope.startIndex1] = { CmdNoteOff, (uint32_t) note, 0.0f, false };
+}
+
+// ---------------------------------------------------------------- auto-play player
+void VaporKeysProcessor::playerSchedule (double beat, int note, int velocity, double lengthBeats)
+{
+    if (numPlayerEvents + 2 > (int) playerEvents.size()) return;
+    playerEvents[(size_t) numPlayerEvents++] = { beat, note, juce::jlimit (1, 127, velocity), true };
+    playerEvents[(size_t) numPlayerEvents++] = { beat + std::max (0.05, lengthBeats), note, 0, false };
+}
+
+void VaporKeysProcessor::playerStrike (double beat, const int* notes, int count, int velocity, double lengthBeats, bool strum)
+{
+    const double strumBeats = strum ? pStrum->load() * 0.001 * playerBps * sr : 0.0;
+    for (int i = 0; i < count; ++i)
+    {
+        playerSeed = playerSeed * 1664525u + 1013904223u;
+        const int v = velocity + (int) ((playerSeed >> 24) % 7) - 3;
+        playerSchedule (beat + strumBeats * i, notes[i], v, lengthBeats - strumBeats * i);
+    }
+}
+
+void VaporKeysProcessor::playerFlush (int pos)
+{
+    for (int k = 0; k < 128; ++k)
+        if (playerHeld[(size_t) k] > 0) { playerHeld[(size_t) k] = 0; emitNoteOff (k, pos); }
+    numPlayerEvents = 0;
+    playerChordSlot = -1;
+    playerChordStart = INT64_MIN;
+}
+
+// one 16th-note step of the pattern
+void VaporKeysProcessor::playerStep (int64_t step)
+{
+    static constexpr int stepsPerChordTable[] = { 8, 16, 32 };
+    const int spc = stepsPerChordTable[juce::jlimit (0, 2, (int) pChordLen->load())];
+    const int loopLen = pLoop->load() > 0.5f ? 8 : 4;
+    auto floorDiv = [] (int64_t a, int64_t b) { return (a >= 0) ? a / b : -((-a + b - 1) / b); };
+
+    const int64_t chordIndex = floorDiv (step, spc);
+    const int inChord = (int) (step - chordIndex * spc);
+    const int slot = (int) (((chordIndex % loopLen) + loopLen) % loopLen);
+
+    if (chordIndex * spc != playerChordStart || slot != playerChordSlot)
+    {
+        playerChordStart = chordIndex * spc;
+        playerChordSlot = slot;
+        const auto spec = getSlot (slot);
+        Chords::Notes upper;
+        playerNotes = Chords::voice (spec, playerPrevUpper, &upper);
+        playerPrevUpper = upper;
+        publishMask (playerNotes);
+        playingSlot.store (slot);
+        lastTriggeredSlot.store (slot);
+        triggerCounter.fetch_add (1);
+    }
+
+    const auto spec = getSlot (slot);
+    const bool hasBass = spec.bass != Chords::bassOff && playerNotes.count > 1;
+    const int bass = playerNotes.n[0];
+    const int* up = playerNotes.n.data() + (hasBass ? 1 : 0);
+    const int upCount = playerNotes.count - (hasBass ? 1 : 0);
+    const int bar = inChord % 16;                         // pattern repeats every bar
+    const double beat = (double) step / 4.0;
+    const double stepB = 0.25;
+    const double toChordEnd = (spc - inChord) * stepB;
+    const int pattern = juce::jlimit (0, 5, (int) pPattern->load());
+
+    auto bassHit = [&] (int vel, double len) { if (hasBass) playerSchedule (beat, bass, vel, std::min (len, toChordEnd) - 0.02); };
+    auto chord   = [&] (int vel, double len) { playerStrike (beat, up, upCount, vel, std::min (len, toChordEnd) - 0.02, true); };
+
+    switch (pattern)
+    {
+        case 0: // Hold
+            if (inChord == 0) { bassHit (92, toChordEnd); chord (88, toChordEnd); }
+            break;
+        case 1: // Pulse (quarters)
+            if (bar == 0) bassHit (94, 16 * stepB);
+            if (bar % 4 == 0) chord (bar == 0 ? 92 : 76, 3.6 * stepB);
+            break;
+        case 2: // 8ths
+            if (bar == 0 || bar == 8) bassHit (90, 7.6 * stepB);
+            if (bar % 2 == 0) chord (bar % 4 == 0 ? 84 : 66, 1.7 * stepB);
+            break;
+        case 3: // Arp up
+        case 4: // Arp up/down
+            if (bar == 0) bassHit (90, 16 * stepB);
+            if (bar % 2 == 0 && upCount > 0)
+            {
+                const int k = bar / 2 + (inChord / 16) * 8;
+                int idx;
+                if (pattern == 3 || upCount < 3) idx = k % upCount;
+                else { const int cyc = 2 * (upCount - 1); const int m = k % cyc; idx = m < upCount ? m : cyc - m; }
+                playerSchedule (beat, up[idx], bar % 4 == 0 ? 84 : 72, std::min (4.0 * stepB, toChordEnd) - 0.02);
+            }
+            break;
+        case 5: // Ballad
+            if (bar == 0)  { bassHit (94, 16 * stepB); chord (88, 5.6 * stepB); }
+            if (bar == 6)  chord (68, 1.8 * stepB);
+            if (bar == 8)  chord (80, 3.8 * stepB);
+            if (bar == 12) chord (72, 3.8 * stepB);
+            break;
+        default: break;
+    }
+}
+
+void VaporKeysProcessor::runPlayer (int n)
+{
+    const bool playOn = pPlay->load() > 0.5f;
+    double bpm = pTempo->load();
+    bool hostPlaying = false, hostHasPos = false;
+    double ppq = 0.0;
+    if (wrapperType != wrapperType_Standalone)
+        if (auto* ph = getPlayHead())
+            if (auto pos = ph->getPosition())
+            {
+                hostPlaying = pos->getIsPlaying();
+                if (auto b = pos->getBpm()) if (*b > 1.0) { if (pSync->load() > 0.5f) bpm = *b; }
+                if (auto p = pos->getPpqPosition()) { ppq = *p; hostHasPos = true; }
+            }
+    const bool sync = pSync->load() > 0.5f && hostHasPos && wrapperType != wrapperType_Standalone;
+    syncActive.store (sync);
+    currentBpm.store ((float) bpm);
+
+    const bool shouldRun = playOn && (! sync || hostPlaying);
+    if (! shouldRun)
+    {
+        if (playerRunning) playerFlush (0);
+        playerRunning = false;
+        playingSlot.store (-1);
+        return;
+    }
+
+    playerBps = bpm / 60.0 / sr;
+    if (! playerRunning)
+    {
+        playerRunning = true;
+        playerBeat = sync ? ppq : 0.0;
+        playerPrevUpper = {};
+        numPlayerEvents = 0;
+        playerChordSlot = -1; playerChordStart = INT64_MIN;
+    }
+    else if (sync && std::abs (ppq - playerBeat) > 0.05)
+    {   // host jumped (loop / locate)
+        playerFlush (0);
+        playerBeat = ppq;
+    }
+    if (sync) playerBeat = ppq;
+
+    const double b0 = playerBeat, b1 = b0 + n * playerBps;
+    playerB0 = b0;
+    for (int64_t st = (int64_t) std::ceil (b0 * 4.0 - 1e-9); (double) st < b1 * 4.0; ++st)
+        playerStep (st);
+
+    // emit due events: note-offs before note-ons at the same time
+    std::sort (playerEvents.begin(), playerEvents.begin() + numPlayerEvents,
+               [] (const PlayerEvent& a, const PlayerEvent& b) { return a.beat < b.beat || (! (b.beat < a.beat) && ! a.on && b.on); });
+    int keep = 0;
+    for (int i = 0; i < numPlayerEvents; ++i)
+    {
+        const auto& e = playerEvents[(size_t) i];
+        if (e.beat < b1)
+        {
+            const int pos = juce::jlimit (0, n - 1, (int) ((e.beat - b0) / playerBps));
+            if (e.on)
+            {
+                if (playerHeld[(size_t) e.note] > 0) emitNoteOff (e.note, pos);   // re-strike
+                ++playerHeld[(size_t) e.note];
+                emitNoteOn (e.note, e.velocity, pos);
+            }
+            else if (playerHeld[(size_t) e.note] > 0 && --playerHeld[(size_t) e.note] == 0)
+                emitNoteOff (e.note, pos);
+        }
+        else playerEvents[(size_t) keep++] = e;
+    }
+    numPlayerEvents = keep;
+    playerBeat = b1;
+
+    static constexpr int spcTable[] = { 8, 16, 32 };
+    const double chordBeats = spcTable[juce::jlimit (0, 2, (int) pChordLen->load())] / 4.0;
+    playProgress.store ((float) std::fmod (std::max (0.0, b1), chordBeats) / (float) chordBeats);
 }
 
 // ---------------------------------------------------------------- chord scheduling
@@ -177,7 +386,9 @@ void VaporKeysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
             for (int i = start; i < start + size; ++i)
             {
                 const auto& c = commands[(size_t) i];
-                if (c.type == CmdChordOn)
+                if (c.type == CmdNoteOn)       midi.addEvent (juce::MidiMessage::noteOn (1, (int) c.spec, (juce::uint8) 96), 0);
+                else if (c.type == CmdNoteOff) midi.addEvent (juce::MidiMessage::noteOff (1, (int) c.spec), 0);
+                else if (c.type == CmdChordOn)
                     startChord (uiSource, Chords::Spec::unpack (c.spec), (int) (c.velocity * 127.0f), 0,
                                 c.autoRelease ? (int) (sr * 0.9) : -1);
                 else
@@ -214,6 +425,8 @@ void VaporKeysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
             for (auto& a : active) if (a.source >= 0) stopChord (a.source, pos);
         events.addEvent (m, pos);
     }
+
+    runPlayer (n);
 
     // auto-released previews
     for (auto& a : active)

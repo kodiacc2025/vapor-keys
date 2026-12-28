@@ -288,30 +288,58 @@ void ExtensionPanel::mouseDown (const juce::MouseEvent& e)
 void ExtensionPanel::mouseUp (const juce::MouseEvent&) { if (onRelease) onRelease(); }
 
 //==================================================================== KeyboardView
+static bool isBlackKey (int n) { const int pc = n % 12; return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10; }
+
+juce::Rectangle<float> KeyboardView::keyRect (int note) const
+{
+    auto keys = getLocalBounds().toFloat().reduced (10.0f, 8.0f);
+    int numWhite = 0, whiteIndex = 0;
+    for (int n = lowNote; n <= highNote; ++n) if (! isBlackKey (n)) { if (n < note) ++whiteIndex; ++numWhite; }
+    const float ww = keys.getWidth() / (float) numWhite;
+    if (isBlackKey (note))
+        return { keys.getX() + ww * (float) whiteIndex - ww * 0.32f, keys.getY(), ww * 0.64f, keys.getHeight() * 0.6f };
+    return { keys.getX() + ww * (float) whiteIndex + 1.0f, keys.getY(), ww - 2.0f, keys.getHeight() };
+}
+
+int KeyboardView::noteAt (juce::Point<float> p) const
+{
+    for (int n = lowNote; n <= highNote; ++n) if (isBlackKey (n) && keyRect (n).contains (p)) return n;
+    for (int n = lowNote; n <= highNote; ++n) if (! isBlackKey (n) && keyRect (n).contains (p)) return n;
+    return -1;
+}
+
+void KeyboardView::mouseDown (const juce::MouseEvent& e)
+{
+    heldNote = noteAt (e.position);
+    if (heldNote >= 0 && onNoteOn) onNoteOn (heldNote);
+}
+
+void KeyboardView::mouseDrag (const juce::MouseEvent& e)
+{
+    const int n = noteAt (e.position);
+    if (n == heldNote) return;
+    if (heldNote >= 0 && onNoteOff) onNoteOff (heldNote);
+    heldNote = n;
+    if (heldNote >= 0 && onNoteOn) onNoteOn (heldNote);
+}
+
+void KeyboardView::mouseUp (const juce::MouseEvent&)
+{
+    if (heldNote >= 0 && onNoteOff) onNoteOff (heldNote);
+    heldNote = -1;
+}
+
 void KeyboardView::paint (juce::Graphics& g)
 {
     auto b = getLocalBounds().toFloat();
     g.setColour (panel); g.fillRoundedRectangle (b, 12.0f);
-    auto keys = b.reduced (10.0f, 8.0f);
-    auto isBlack = [] (int n) { const int pc = n % 12; return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10; };
     auto bit = [] (uint64_t lo, uint64_t hi, int n) { return n < 64 ? ((lo >> n) & 1) != 0 : ((hi >> (n - 64)) & 1) != 0; };
-
-    int numWhite = 0;
-    for (int n = lowNote; n <= highNote; ++n) if (! isBlack (n)) ++numWhite;
-    const float ww = keys.getWidth() / (float) numWhite;
-    std::array<float, 128> xPos {};
-    int wi = 0;
-    for (int n = lowNote; n <= highNote; ++n)
-    {
-        if (isBlack (n)) { xPos[(size_t) n] = keys.getX() + ww * (float) wi - ww * 0.32f; continue; }
-        xPos[(size_t) n] = keys.getX() + ww * (float) wi++;
-    }
 
     const std::array<int, 8> trig { 36, 38, 40, 41, 43, 45, 47, 48 };
     for (int n = lowNote; n <= highNote; ++n)
     {
-        if (isBlack (n)) continue;
-        auto r = juce::Rectangle<float> (xPos[(size_t) n] + 1.0f, keys.getY(), ww - 2.0f, keys.getHeight());
+        if (isBlackKey (n)) continue;
+        auto r = keyRect (n);
         const bool down = bit (soundLo, soundHi, n), inChord = bit (chordLo, chordHi, n);
         const int slot = (int) (std::find (trig.begin(), trig.end(), n) - trig.begin());
         if (down)
@@ -333,8 +361,8 @@ void KeyboardView::paint (juce::Graphics& g)
     }
     for (int n = lowNote; n <= highNote; ++n)
     {
-        if (! isBlack (n)) continue;
-        auto r = juce::Rectangle<float> (xPos[(size_t) n], keys.getY(), ww * 0.64f, keys.getHeight() * 0.6f);
+        if (! isBlackKey (n)) continue;
+        auto r = keyRect (n);
         const bool down = bit (soundLo, soundHi, n), inChord = bit (chordLo, chordHi, n);
         if (down) g.setGradientFill (juce::ColourGradient (accentC, r.getX(), r.getY(), accentB, r.getX(), r.getBottom(), false));
         else      g.setGradientFill (juce::ColourGradient (juce::Colour (0xff2a2438), r.getX(), r.getY(), juce::Colour (0xff121018), r.getX(), r.getBottom(), false));
@@ -342,6 +370,134 @@ void KeyboardView::paint (juce::Graphics& g)
         if (inChord && ! down) { g.setColour (accentB); g.fillEllipse (r.getCentreX() - 3.0f, r.getBottom() - 11.0f, 6.0f, 6.0f); }
     }
 }
+
+//==================================================================== ParamStepper / ToggleParam / PlayButton
+ParamStepper::ParamStepper (juce::RangedAudioParameter& p, const juce::String& t, bool drag)
+    : param (p), attachment (p, [this] (float) { repaint(); }, nullptr), title (t), draggable (drag)
+{
+    attachment.sendInitialUpdate();
+    setMouseCursor (drag ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::PointingHandCursor);
+}
+
+void ParamStepper::step (float delta)
+{
+    const auto& r = param.getNormalisableRange();
+    const float interval = r.interval > 0.0f ? r.interval : (r.end - r.start) / 100.0f;
+    const float cur = param.convertFrom0to1 (param.getValue());
+    attachment.setValueAsCompleteGesture (juce::jlimit (r.start, r.end, cur + delta * interval));
+}
+
+void ParamStepper::paint (juce::Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (panel2); g.fillRoundedRectangle (b, 12.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.07f)); g.drawRoundedRectangle (b, 12.0f, 1.0f);
+    auto top = b.removeFromTop (b.getHeight() * 0.42f);
+    g.setColour (dimText); g.setFont (font (10.0f, true).withExtraKerningFactor (0.16f));
+    g.drawText (title.toUpperCase(), top.translated (0, 3), juce::Justification::centred);
+    g.setColour (text); g.setFont (font (15.5f, true));
+    g.drawText (overrideText.isNotEmpty() ? overrideText : param.getCurrentValueAsText(), b.translated (0, -2), juce::Justification::centred);
+    if (overrideText.isEmpty())
+    {
+        g.setColour (accentA.brighter (0.3f)); g.setFont (font (15.0f, true));
+        g.drawText ("<", b.removeFromLeft (24).translated (5, -2), juce::Justification::centred);
+        g.drawText (">", b.removeFromRight (24).translated (-5, -2), juce::Justification::centred);
+    }
+}
+
+void ParamStepper::mouseDown (const juce::MouseEvent& e)
+{
+    dragged = false;
+    dragStartValue = param.convertFrom0to1 (param.getValue());
+    if (! draggable && overrideText.isEmpty()) step (e.x < getWidth() / 2 ? -1.0f : 1.0f);
+}
+
+void ParamStepper::mouseDrag (const juce::MouseEvent& e)
+{
+    if (! draggable || overrideText.isNotEmpty() || std::abs (e.getDistanceFromDragStartY()) < 3) return;
+    if (! dragged) { dragged = true; attachment.beginGesture(); }
+    const auto& r = param.getNormalisableRange();
+    attachment.setValueAsPartOfGesture (juce::jlimit (r.start, r.end, std::round (dragStartValue - (float) e.getDistanceFromDragStartY() * 0.5f)));
+}
+
+void ParamStepper::mouseUp (const juce::MouseEvent& e)
+{
+    if (dragged) { attachment.endGesture(); return; }
+    if (draggable && overrideText.isEmpty()) step (e.x < getWidth() / 2 ? -1.0f : 1.0f);
+}
+
+void ParamStepper::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
+{
+    if (overrideText.isEmpty()) step (w.deltaY > 0 ? 1.0f : -1.0f);
+}
+
+ToggleParam::ToggleParam (juce::RangedAudioParameter& p, const juce::String& t, const juce::String& onT, const juce::String& offT)
+    : param (p), attachment (p, [this] (float v) { on = v > 0.5f; repaint(); }, nullptr), title (t), onText (onT), offText (offT)
+{
+    attachment.sendInitialUpdate();
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+}
+
+void ToggleParam::paint (juce::Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (panel2); g.fillRoundedRectangle (b, 12.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.07f)); g.drawRoundedRectangle (b, 12.0f, 1.0f);
+    auto top = b.removeFromTop (b.getHeight() * 0.42f);
+    g.setColour (dimText); g.setFont (font (10.0f, true).withExtraKerningFactor (0.16f));
+    g.drawText (title.toUpperCase(), top.translated (0, 3), juce::Justification::centred);
+    auto pill = b.withSizeKeepingCentre (std::min (b.getWidth() - 16.0f, 64.0f), 22.0f).translated (0, -2);
+    if (on && ! dimmed) g.setGradientFill (juce::ColourGradient (accentA, pill.getX(), 0, accentB, pill.getRight(), 0, false));
+    else g.setColour (juce::Colour (0xff100c19));
+    g.fillRoundedRectangle (pill, 11.0f);
+    g.setColour (on && ! dimmed ? juce::Colours::white : dimText); g.setFont (font (11.5f, true));
+    g.drawText (on ? onText : offText, pill, juce::Justification::centred);
+}
+
+void ToggleParam::mouseDown (const juce::MouseEvent&) { attachment.setValueAsCompleteGesture (on ? 0.0f : 1.0f); }
+
+PlayButton::PlayButton (juce::RangedAudioParameter& p)
+    : param (p), attachment (p, [this] (float v) { on = v > 0.5f; repaint(); }, nullptr)
+{
+    attachment.sendInitialUpdate();
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+}
+
+void PlayButton::paint (juce::Graphics& g)
+{
+    auto b = getLocalBounds().toFloat();
+    const float d = std::min (b.getWidth(), b.getHeight()) - 6.0f;
+    auto c = juce::Rectangle<float> (d, d).withCentre (b.getCentre());
+    if (running)
+    {
+        g.setColour (accentB.withAlpha (0.18f + 0.22f * pulse));
+        g.fillEllipse (c.expanded (2.0f + 3.0f * pulse));
+    }
+    if (on) g.setGradientFill (juce::ColourGradient (accentC, c.getX(), c.getY(), accentB, c.getRight(), c.getBottom(), false));
+    else    g.setGradientFill (juce::ColourGradient (juce::Colour (0xff2d2642), c.getX(), c.getY(), juce::Colour (0xff15111f), c.getX(), c.getBottom(), false));
+    g.fillEllipse (c);
+    g.setColour (juce::Colours::white.withAlpha (on ? 0.35f : 0.1f));
+    g.drawEllipse (c.reduced (0.5f), 1.2f);
+
+    g.setColour (juce::Colours::white);
+    const auto cc = c.getCentre();
+    const float s = d * 0.2f;
+    if (on)
+        g.fillRoundedRectangle (juce::Rectangle<float> (s * 1.7f, s * 1.7f).withCentre (cc), 3.0f);
+    else
+    {
+        juce::Path tri;
+        tri.addTriangle (cc.x - s * 0.7f, cc.y - s, cc.x - s * 0.7f, cc.y + s, cc.x + s * 1.05f, cc.y);
+        g.fillPath (tri);
+    }
+    if (waiting)
+    {
+        g.setColour (dimText); g.setFont (font (9.0f, true));
+        g.drawText ("WAITING FOR DAW", b.withTrimmedTop (b.getHeight() - 10.0f).translated (0, 6), juce::Justification::centred);
+    }
+}
+
+void PlayButton::mouseDown (const juce::MouseEvent&) { attachment.setValueAsCompleteGesture (on ? 0.0f : 1.0f); }
 
 //==================================================================== SlotStrip
 juce::Rectangle<float> SlotStrip::toggleRect() const { return getLocalBounds().toFloat().reduced (10.0f).removeFromLeft (118.0f); }
@@ -386,7 +542,15 @@ void SlotStrip::paint (juce::Graphics& g)
             g.setGradientFill (juce::ColourGradient (accentC, r.getX(), 0, accentB, r.getRight(), 0, false));
             g.drawRoundedRectangle (r.reduced (1.0f), 10.0f, 2.0f);
         }
-        g.setColour (sel ? juce::Colours::white : text);
+        if (i == playingSlot)
+        {
+            auto bar = r.reduced (8.0f, 0.0f).removeFromBottom (4.0f).translated (0, -6.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.08f)); g.fillRoundedRectangle (bar, 2.0f);
+            g.setGradientFill (juce::ColourGradient (accentC, bar.getX(), 0, accentB, bar.getRight(), 0, false));
+            g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, progress)), 2.0f);
+        }
+        const bool outOfLoop = i >= loopLen && playingSlot >= 0;
+        g.setColour (sel ? juce::Colours::white : (outOfLoop ? text.withAlpha (0.35f) : text));
         g.setFont (font (names[(size_t) i].length() > 7 ? 13.0f : 16.0f, true));
         g.drawText (names[(size_t) i], r, juce::Justification::centred);
         g.setColour (triggerOn ? dimText : dimText.withAlpha (0.35f)); g.setFont (font (9.5f, true));
@@ -405,6 +569,12 @@ void SlotStrip::mouseUp (const juce::MouseEvent&) { if (onRelease) onRelease(); 
 //==================================================================== Editor
 VaporKeysEditor::VaporKeysEditor (VaporKeysProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
+      playButton (*p.apvts.getParameter ("play")),
+      patternStep (*p.apvts.getParameter ("pattern"), "Pattern", false),
+      tempoStep (*p.apvts.getParameter ("tempo"), "Tempo", true),
+      lengthStep (*p.apvts.getParameter ("chordlen"), "Chord Length", false),
+      loopStep (*p.apvts.getParameter ("loop"), "Loop", false),
+      syncToggle (*p.apvts.getParameter ("sync"), "DAW Sync", "ON", "OFF"),
       tone (p.apvts, "tone", "Tone"), hammer (p.apvts, "hammer", "Hammer"), decay (p.apvts, "decay", "Decay"),
       release (p.apvts, "release", "Release"), unison (p.apvts, "unison", "Unison"), width (p.apvts, "width", "Width"),
       room (p.apvts, "room", "Room"), strum (p.apvts, "strum", "Strum"), volume (p.apvts, "volume", "Volume")
@@ -414,8 +584,13 @@ VaporKeysEditor::VaporKeysEditor (VaporKeysProcessor& p)
 
     keyStep.title = "Key"; invStep.title = "Inversion"; octStep.title = "Octave"; bassStep.title = "Bass";
     for (auto* c : std::initializer_list<juce::Component*> { &keyboard, &wheel, &extensions, &keyStep, &invStep, &octStep, &bassStep, &strip,
-                                                             &tone, &hammer, &decay, &release, &unison, &width, &room, &strum, &volume })
+                                                             &tone, &hammer, &decay, &release, &unison, &width, &room, &strum, &volume,
+                                                             &playButton, &patternStep, &tempoStep, &lengthStep, &loopStep, &syncToggle })
         addAndMakeVisible (c);
+
+    keyboard.onNoteOn  = [this] (int n) { proc.uiNoteOn (n); };
+    keyboard.onNoteOff = [this] (int n) { proc.uiNoteOff (n); };
+    if (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone) syncToggle.setVisible (false);
 
     wheel.onPress = [this] (int root, bool minor)
     {
@@ -471,7 +646,7 @@ VaporKeysEditor::VaporKeysEditor (VaporKeysProcessor& p)
 
     lastTriggerCount = proc.triggerCounter.load();
     refresh();
-    setSize (1040, 700);
+    setSize (1040, 790);
     startTimerHz (30);
 }
 
@@ -515,11 +690,28 @@ void VaporKeysEditor::timerCallback()
         if (s >= 0)
         {
             proc.selectedSlot = s; spec = proc.getSlot (s);
-            strip.flashSlot = s; strip.flash = 1.0f;
+            if (proc.playingSlot.load() < 0) { strip.flashSlot = s; strip.flash = 1.0f; }
             refresh();
         }
     }
     if (strip.flash > 0.0f) { strip.flash = std::max (0.0f, strip.flash - 0.08f); strip.repaint(); }
+
+    // player
+    const int ps = proc.playingSlot.load();
+    const bool playOn = proc.apvts.getRawParameterValue ("play")->load() > 0.5f;
+    const bool sync = proc.syncActive.load();
+    playButton.running = ps >= 0;
+    playButton.waiting = playOn && ps < 0 && sync;
+    playButton.pulse = ps >= 0 ? 0.5f + 0.5f * std::sin ((float) juce::Time::getMillisecondCounter() * 0.006f) : 0.0f;
+    playButton.repaint();
+    const juce::String hostTempo = sync ? juce::String (juce::roundToInt (proc.currentBpm.load())) + " BPM" : juce::String();
+    if (tempoStep.overrideText != hostTempo) { tempoStep.overrideText = hostTempo; tempoStep.repaint(); }
+    const int loopLen = proc.apvts.getRawParameterValue ("loop")->load() > 0.5f ? 8 : 4;
+    if (ps != strip.playingSlot || ps >= 0 || loopLen != strip.loopLen)
+    {
+        strip.playingSlot = ps; strip.progress = proc.playProgress.load(); strip.loopLen = loopLen;
+        strip.repaint();
+    }
 
     const uint64_t a = proc.soundingLo.load(), b = proc.soundingHi.load(), c = proc.chordLo.load(), d = proc.chordHi.load();
     if (a != keyboard.soundLo || b != keyboard.soundHi || c != keyboard.chordLo || d != keyboard.chordHi)
@@ -527,7 +719,7 @@ void VaporKeysEditor::timerCallback()
         keyboard.soundLo = a; keyboard.soundHi = b; keyboard.chordLo = c; keyboard.chordHi = d;
         juce::StringArray names;
         for (int n = 0; n < 128; ++n)
-            if (n < 64 ? ((c >> n) & 1) : ((d >> (n - 64)) & 1)) names.add (Chords::noteName (n));
+            if (n < 64 ? ((c >> n) & 1) : ((d >> (n - 64)) & 1)) names.addIfNotAlreadyThere (Chords::noteName (n));
         wheel.centreNotes = names.joinIntoString ("  ");
         keyboard.repaint(); wheel.repaint();
     }
@@ -586,5 +778,13 @@ void VaporKeysEditor::resized()
     Knob* grid[9] = { &tone, &hammer, &decay, &release, &unison, &width, &room, &strum, &volume };
     for (int i = 0; i < 9; ++i) grid[i]->setBounds (knobs.getX() + (i % 3) * kw, knobs.getY() + (i / 3) * kh, kw, kh);
 
-    strip.setBounds (20, 576, 1000, 104);
+    // player row
+    auto row = juce::Rectangle<int> (20, 572, 1000, 76);
+    playButton.setBounds (row.removeFromLeft (84));
+    row.removeFromLeft (8);
+    const int w = (row.getWidth() - 4 * 10) / 5;
+    for (auto* c : std::initializer_list<juce::Component*> { &patternStep, &tempoStep, &lengthStep, &loopStep, &syncToggle })
+    { c->setBounds (row.removeFromLeft (w)); row.removeFromLeft (10); }
+
+    strip.setBounds (20, 662, 1000, 108);
 }

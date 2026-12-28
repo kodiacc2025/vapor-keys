@@ -38,6 +38,8 @@ public:
     // ---- UI -> audio thread -----------------------------------------------
     void uiChordOn (const Chords::Spec& spec, float velocity, bool autoRelease);
     void uiChordOff();
+    void uiNoteOn (int note);
+    void uiNoteOff (int note);
     Chords::Spec getSlot (int i) const { return Chords::Spec::unpack (slots[(size_t) i].load()); }
     void setSlot (int i, const Chords::Spec& s) { slots[(size_t) i].store (s.pack()); }
     int  selectedSlot = 0;   // UI thread only (saved in state)
@@ -48,12 +50,16 @@ public:
     std::atomic<int> lastTriggeredSlot { -1 };
     std::atomic<int> triggerCounter { 0 };
     std::atomic<float> outputLevel { 0.0f };
+    std::atomic<int> playingSlot { -1 };        // player: slot currently playing, -1 = stopped
+    std::atomic<float> playProgress { 0.0f };   // player: 0..1 within the current chord
+    std::atomic<float> currentBpm { 90.0f };
+    std::atomic<bool> syncActive { false };     // player follows the host transport
 
     juce::AudioProcessorValueTreeState apvts;
 
 private:
     struct Command { int type; uint32_t spec; float velocity; bool autoRelease; };
-    enum { CmdChordOn, CmdChordOff };
+    enum { CmdChordOn, CmdChordOff, CmdNoteOn, CmdNoteOff };
     juce::AbstractFifo fifo { 64 };
     std::array<Command, 64> commands;
 
@@ -72,6 +78,23 @@ private:
     void emitNoteOff (int note, int pos);
     void publishMask (const Chords::Notes&);
 
+    // ---- auto-play player ---------------------------------------------------
+    struct PlayerEvent { double beat; int note; int velocity; bool on; };
+    void runPlayer (int n);
+    void playerStep (int64_t step);
+    void playerSchedule (double beat, int note, int velocity, double lengthBeats);
+    void playerStrike (double beat, const int* notes, int count, int velocity, double lengthBeats, bool strum);
+    void playerFlush (int pos);
+    std::array<PlayerEvent, 512> playerEvents;
+    int numPlayerEvents = 0;
+    std::array<int, 128> playerHeld {};
+    bool playerRunning = false;
+    double playerBeat = 0.0, playerB0 = 0.0, playerBps = 0.0;
+    int playerChordSlot = -1;
+    int64_t playerChordStart = INT64_MIN;
+    Chords::Notes playerNotes, playerPrevUpper;
+    uint32_t playerSeed = 777u;
+
     PianoEngine engine;
     juce::Reverb reverb;
     std::array<std::atomic<uint32_t>, numSlots> slots;
@@ -88,6 +111,8 @@ private:
     std::atomic<float>* pTone; std::atomic<float>* pHammer; std::atomic<float>* pDecay; std::atomic<float>* pRelease;
     std::atomic<float>* pUnison; std::atomic<float>* pWidth; std::atomic<float>* pRoom; std::atomic<float>* pStrum;
     std::atomic<float>* pVolume; std::atomic<float>* pTrigger;
+    std::atomic<float>* pPlay; std::atomic<float>* pSync; std::atomic<float>* pTempo;
+    std::atomic<float>* pPattern; std::atomic<float>* pChordLen; std::atomic<float>* pLoop;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VaporKeysProcessor)
 };

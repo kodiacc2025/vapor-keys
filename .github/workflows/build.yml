@@ -11,17 +11,19 @@ jobs:
       - uses: actions/checkout@v5
       - name: "Configure (Universal - Apple Silicon + Intel)"
         run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
-      - name: Build AU + VST3
-        run: cmake --build build --config Release --target VaporKeys_AU VaporKeys_VST3 -- -quiet
+      - name: Build AU + VST3 + App
+        run: cmake --build build --config Release --target VaporKeys_AU VaporKeys_VST3 VaporKeys_Standalone -- -quiet
       - name: Ad-hoc sign + package
         run: |
           cd build/VaporKeys_artefacts/Release
           codesign --force --deep -s - "AU/Vapor Keys.component"
           codesign --force --deep -s - "VST3/Vapor Keys.vst3"
+          codesign --force --deep -s - "Standalone/Vapor Keys.app"
           mkdir -p ../../../out
           ditto -c -k --keepParent "AU/Vapor Keys.component" "../../../out/VaporKeys-AU-mac.zip"
           ditto -c -k --keepParent "VST3/Vapor Keys.vst3" "../../../out/VaporKeys-VST3-mac.zip"
-      - uses: actions/upload-artifact@v5
+          ditto -c -k --keepParent "Standalone/Vapor Keys.app" "../../../out/VaporKeys-App-mac.zip"
+      - uses: actions/upload-artifact@v6
         with:
           name: VaporKeys-macOS
           path: out/
@@ -31,8 +33,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: cmake -B build
-      - run: cmake --build build --config Release --target VaporKeys_VST3 --parallel 4
-      - uses: actions/upload-artifact@v5
+      - run: cmake --build build --config Release --target VaporKeys_VST3 VaporKeys_Standalone --parallel 4
+      - uses: actions/upload-artifact@v6
         with:
           name: VaporKeys-Windows
-          path: build/VaporKeys_artefacts/Release/VST3/
+          path: |
+            build/VaporKeys_artefacts/Release/VST3/
+            build/VaporKeys_artefacts/Release/Standalone/
