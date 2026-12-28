@@ -78,28 +78,37 @@ void Knob::paint (juce::Graphics& g)
     g.drawText (valueText, b.removeFromBottom (18), juce::Justification::centred);
 }
 
-//==================================================================== Stepper
-void Stepper::paint (juce::Graphics& g)
-{
-    auto b = getLocalBounds().toFloat().reduced (1.0f);
-    g.setColour (panel2); g.fillRoundedRectangle (b, 12.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.07f)); g.drawRoundedRectangle (b, 12.0f, 1.0f);
-    auto top = b.removeFromTop (b.getHeight() * 0.42f);
-    g.setColour (dimText); g.setFont (font (10.5f, true).withExtraKerningFactor (0.16f));
-    g.drawText (title.toUpperCase(), top.translated (0, 3), juce::Justification::centred);
-    g.setColour (text); g.setFont (font (17.0f, true));
-    g.drawText (value, b.translated (0, -3), juce::Justification::centred);
-    g.setColour (accentA.brighter (0.3f)); g.setFont (font (16.0f, true));
-    g.drawText ("<", b.removeFromLeft (28).translated (6, -3), juce::Justification::centred);
-    g.drawText (">", b.removeFromRight (28).translated (-6, -3), juce::Justification::centred);
-}
-void Stepper::mouseDown (const juce::MouseEvent& e) { if (onStep) onStep (e.x < getWidth() / 2 ? -1 : 1); }
-
 //==================================================================== ChordWheel
 static juce::Point<float> polar (juce::Point<float> c, float r, float degrees)
 {
     const float a = juce::degreesToRadians (degrees);
     return { c.x + r * std::sin (a), c.y - r * std::cos (a) };
+}
+
+// options arcs (right side of the wheel)
+static const int optInner[] = { Chords::None, Chords::Seven, Chords::Maj7, Chords::Add9, Chords::Sus4, Chords::Dim, Chords::Aug };
+static const int optOuter[] = { Chords::Six, Chords::Nine, Chords::Eleven, Chords::Thirteen, Chords::SevenSharp9, Chords::Sus2 };
+static constexpr float optFrom = 45.0f, optTo = 135.0f;     // degrees, clockwise from 12 o'clock
+static constexpr float leftFrom = 225.0f, leftTo = 315.0f;
+static const char* leftTitles[] = { "KEY", "INVERSION", "OCTAVE", "BASS" };
+
+static juce::String optionLabel (int ext, bool minor)
+{
+    if (ext == Chords::None) return minor ? "Minor" : "Major";
+    if (minor)
+        switch (ext)
+        {
+            case Chords::Six: return "m6";      case Chords::Seven: return "m7";    case Chords::Maj7: return "mMaj7";
+            case Chords::Nine: return "m9";     case Chords::Add9: return "madd9";  case Chords::Eleven: return "m11";
+            case Chords::Thirteen: return "m13"; default: break;
+        }
+    return Chords::extensionLabel (ext);
+}
+
+ChordWheel::Geo ChordWheel::geo() const
+{
+    const float scale = (float) getHeight() / 382.0f;
+    return { { (float) getWidth() * 0.5f + 28.0f * scale, (float) getHeight() * 0.5f }, 142.0f * scale, scale };
 }
 
 bool ChordWheel::animate()
@@ -112,29 +121,108 @@ bool ChordWheel::animate()
 
 ChordWheel::Hit ChordWheel::hitAt (juce::Point<float> p) const
 {
-    const auto c = getLocalBounds().toFloat().getCentre();
-    const float R = std::min (getWidth(), getHeight()) * 0.5f - 6.0f;
-    const float d = p.getDistanceFrom (c);
+    const auto gm = geo();
+    const float R = gm.R, s = gm.scale;
+    const float d = p.getDistanceFrom (gm.c);
+    float deg = juce::radiansToDegrees (std::atan2 (p.x - gm.c.x, -(p.y - gm.c.y)));
+    if (deg < 0) deg += 360.0f;
     Hit h;
     if (d < R * 0.40f) { h.ring = 2; return h; }
-    if (d > R) return h;
-    h.ring = d > R * 0.70f ? 0 : (d > R * 0.44f ? 1 : -1);
-    if (h.ring < 0) return h;
-    float deg = juce::radiansToDegrees (std::atan2 (p.x - c.x, -(p.y - c.y))) + rotation;
-    h.pos = ((int) std::round (deg / 30.0f) % 12 + 12) % 12;
+    if (d <= R)
+    {
+        h.ring = d > R * 0.70f ? 0 : (d > R * 0.44f ? 1 : -1);
+        if (h.ring < 0) return h;
+        h.pos = ((int) std::round ((deg + rotation) / 30.0f) % 12 + 12) % 12;
+        return h;
+    }
+    if (deg >= optFrom && deg <= optTo)
+    {
+        if (d >= R + 6 * s && d <= R + 58 * s)  { h.ring = 3; h.pos = juce::jlimit (0, 6, (int) ((deg - optFrom) / ((optTo - optFrom) / 7.0f))); }
+        if (d >= R + 62 * s && d <= R + 114 * s) { h.ring = 4; h.pos = juce::jlimit (0, 5, (int) ((deg - optFrom) / ((optTo - optFrom) / 6.0f))); }
+        return h;
+    }
+    if (deg >= leftFrom && deg <= leftTo && d >= R + 6 * s && d <= R + 100 * s)
+    {
+        h.ring = 5;
+        h.pos = juce::jlimit (0, 3, (int) ((leftTo - deg) / ((leftTo - leftFrom) / 4.0f)));
+        const float mid = leftTo - ((float) h.pos + 0.5f) * (leftTo - leftFrom) / 4.0f;
+        h.leftHalf = p.x < polar (gm.c, R + 53 * s, mid).x;   // "<" left half, ">" right half
+    }
     return h;
 }
 
 void ChordWheel::paint (juce::Graphics& g)
 {
-    const auto c = getLocalBounds().toFloat().getCentre();
-    const float R = std::min (getWidth(), getHeight()) * 0.5f - 6.0f;
+    const auto gm = geo();
+    const auto c = gm.c;
+    const float R = gm.R, sc = gm.scale;
     const float rMajIn = R * 0.70f, rMinIn = R * 0.44f, rCentre = R * 0.40f;
     const int keyPos = Chords::circlePosition (key);
     auto circle = [&] (float r) { return juce::Rectangle<float> (r * 2, r * 2).withCentre (c); };
+    auto sector = [&] (float rIn, float rOut, float a0, float a1)
+    {
+        juce::Path p;
+        p.addPieSegment (circle (rOut), juce::degreesToRadians (a0), juce::degreesToRadians (a1), rIn / rOut);
+        return p;
+    };
 
-    // outer glow + base disc
-    g.setColour (accentA.withAlpha (0.08f)); g.fillEllipse (circle (R + 5));
+    // ---------------- option arcs (right) and settings arc (left)
+    auto drawBand = [&] (int ring, int count, float rIn, float rOut, float from, float to, bool reverse)
+    {
+        const float step = (to - from) / (float) count;
+        for (int i = 0; i < count; ++i)
+        {
+            const float a0 = reverse ? to - step * (float) (i + 1) : from + step * (float) i;
+            const float a1 = a0 + step;
+            auto seg = sector (rIn, rOut, a0 + 0.7f, a1 - 0.7f);
+            const int ext = ring == 3 ? optInner[i] : (ring == 4 ? optOuter[i] : -1);
+            const bool sel = ring != 5 && hasCurrent && ext == current.ext;
+            const bool avail = ring == 5 || Chords::extensionAvailable (ext, current.minor);
+            const bool isHover = hover.ring == ring && hover.pos == i;
+            const bool isPressed = pressed.ring == ring && pressed.pos == i;
+            const auto mid = (a0 + a1) * 0.5f;
+            const auto lp = polar (c, (rIn + rOut) * 0.5f, mid);
+
+            if (sel)
+                g.setGradientFill (juce::ColourGradient (accentA, polar (c, rIn, a0), accentB, polar (c, rOut, a1), false));
+            else
+                g.setColour (ring == 4 ? panel2.darker (0.12f) : panel2);
+            g.fillPath (seg);
+            if (! sel && avail && (isHover || isPressed)) { g.setColour (accentA.withAlpha (isPressed ? 0.4f : 0.16f)); g.fillPath (seg); }
+            g.setColour (juce::Colours::white.withAlpha (0.06f)); g.strokePath (seg, juce::PathStrokeType (1.0f));
+
+            const float boxW = (rOut - rIn) - 4.0f * sc, boxH = std::min (40.0f * sc, (rIn + rOut) * 0.5f * juce::degreesToRadians (step));
+            auto box = juce::Rectangle<float> (boxW, boxH).withCentre (lp);
+            if (ring == 5)
+            {
+                g.setColour (dimText); g.setFont (font (8.5f * sc, true).withExtraKerningFactor (0.12f));
+                box = box.withSizeKeepingCentre (boxW, 44.0f * sc);
+                g.drawText (leftTitles[i], box.withHeight (16.0f * sc), juce::Justification::centred);
+                auto valueArea = box.withTrimmedTop (20.0f * sc).withHeight (20.0f * sc);
+                g.setColour (text); g.setFont (font (13.5f * sc, true));
+                g.drawText (leftValues[(size_t) i], valueArea, juce::Justification::centred);
+                g.setColour (accentA.brighter (0.3f)); g.setFont (font (13.0f * sc, true));
+                g.drawText ("<", valueArea.withWidth (14.0f * sc), juce::Justification::centred);
+                g.drawText (">", valueArea.withTrimmedLeft (boxW - 14.0f * sc), juce::Justification::centred);
+            }
+            else
+            {
+                g.setColour (sel ? juce::Colours::white : (avail ? text : dimText.withAlpha (0.35f)));
+                g.setFont (font (12.5f * sc, sel));
+                g.drawText (optionLabel (ext, current.minor), box, juce::Justification::centred);
+            }
+        }
+    };
+    drawBand (3, 7, R + 6 * sc, R + 58 * sc, optFrom, optTo, false);
+    drawBand (4, 6, R + 62 * sc, R + 114 * sc, optFrom, optTo, false);
+    drawBand (5, 4, R + 6 * sc, R + 100 * sc, leftFrom, leftTo, true);
+
+    g.setColour (dimText); g.setFont (font (9.0f * sc, true).withExtraKerningFactor (0.2f));
+    g.drawText ("OPTIONS", juce::Rectangle<float> (90 * sc, 14 * sc).withCentre (polar (c, R + 32 * sc, optFrom - 6.0f)), juce::Justification::centred);
+    g.drawText ("MORE", juce::Rectangle<float> (90 * sc, 14 * sc).withCentre (polar (c, R + 88 * sc, optFrom - 4.5f)), juce::Justification::centred);
+
+    // ---------------- the wheel
+    g.setColour (accentA.withAlpha (0.08f)); g.fillEllipse (circle (R + 4));
     g.setColour (panel); g.fillEllipse (circle (R));
 
     int selPos = -1, selRing = -1;
@@ -150,9 +238,7 @@ void ChordWheel::paint (juce::Graphics& g)
         for (int p = 0; p < 12; ++p)
         {
             const float mid = (float) p * 30.0f - rotation;
-            juce::Path seg;
-            seg.addPieSegment (circle (rOut), juce::degreesToRadians (mid - 15.0f), juce::degreesToRadians (mid + 15.0f), rIn / rOut);
-
+            auto seg = sector (rIn, rOut, mid - 15.0f, mid + 15.0f);
             int rel = ((p - keyPos) % 12 + 12) % 12; if (rel > 6) rel -= 12;
             const bool diatonic = std::abs (rel) <= 1;
             const bool isSel = p == selPos && ring == selRing;
@@ -175,22 +261,18 @@ void ChordWheel::paint (juce::Graphics& g)
             g.setColour (juce::Colour (0xff0a0810)); g.strokePath (seg, juce::PathStrokeType (1.5f));
 
             const int pc = Chords::pcAtCirclePosition (p);
-            juce::String label = ring == 0 ? juce::String (Chords::noteName (pc))
-                                           : juce::String (Chords::noteName ((pc + 9) % 12)) + "m";
+            juce::String label = ring == 0 ? juce::String (Chords::noteName (pc)) : juce::String (Chords::noteName ((pc + 9) % 12)) + "m";
             const auto lp = polar (c, (rOut + rIn) * 0.5f, mid);
             g.setColour (isSel ? juce::Colours::white : (diatonic ? text : dimText));
-            g.setFont (font (ring == 0 ? R * 0.085f : R * 0.068f, isSel || diatonic));
-            g.drawText (label, juce::Rectangle<float> (R * 0.4f, R * 0.14f).withCentre (lp), juce::Justification::centred);
+            g.setFont (font (ring == 0 ? R * 0.095f : R * 0.075f, isSel || diatonic));
+            g.drawText (label, juce::Rectangle<float> (R * 0.4f, R * 0.15f).withCentre (lp), juce::Justification::centred);
         }
     }
 
-    // diatonic wedge outline (IV - I - V / ii - vi - iii)
-    {
+    {   // diatonic wedge outline
         const float mid = (float) keyPos * 30.0f - rotation;
-        juce::Path wedge;
-        wedge.addPieSegment (circle (R), juce::degreesToRadians (mid - 45.0f), juce::degreesToRadians (mid + 45.0f), rMinIn / R);
         g.setColour (accentA.withAlpha (0.55f));
-        g.strokePath (wedge, juce::PathStrokeType (1.6f));
+        g.strokePath (sector (rMinIn, R, mid - 45.0f, mid + 45.0f), juce::PathStrokeType (1.6f));
     }
 
     // centre
@@ -202,9 +284,9 @@ void ChordWheel::paint (juce::Graphics& g)
     g.setColour (text);
     g.setFont (font (rCentre * (centreName.length() > 6 ? 0.24f : 0.32f), true));
     g.drawText (centreName, cc.withTrimmedTop (rCentre * 0.45f).withHeight (rCentre * 0.55f), juce::Justification::centred);
-    g.setColour (dimText); g.setFont (font (rCentre * 0.12f));
+    g.setColour (dimText); g.setFont (font (rCentre * 0.13f));
     g.drawText (centreNotes, cc.withTrimmedTop (rCentre * 1.05f).withHeight (rCentre * 0.25f).reduced (rCentre * 0.1f, 0), juce::Justification::centred);
-    g.setFont (font (rCentre * 0.1f, true).withExtraKerningFactor (0.2f));
+    g.setFont (font (rCentre * 0.11f, true).withExtraKerningFactor (0.2f));
     g.drawText ("KEY " + juce::String (Chords::noteName (key)), cc.withTrimmedTop (rCentre * 0.22f).withHeight (rCentre * 0.22f), juce::Justification::centred);
 }
 
@@ -212,80 +294,39 @@ void ChordWheel::mouseDown (const juce::MouseEvent& e)
 {
     pressed = hitAt (e.position);
     if (pressed.ring == 2) { if (onCentre) onCentre(); }
-    else if (pressed.ring >= 0 && onPress)
+    else if (pressed.ring == 0 || pressed.ring == 1)
     {
         const int pc = Chords::pcAtCirclePosition (pressed.pos);
-        onPress (pressed.ring == 0 ? pc : (pc + 9) % 12, pressed.ring == 1);
+        if (onPress) onPress (pressed.ring == 0 ? pc : (pc + 9) % 12, pressed.ring == 1);
+    }
+    else if (pressed.ring == 3 || pressed.ring == 4)
+    {
+        const int ext = pressed.ring == 3 ? optInner[pressed.pos] : optOuter[pressed.pos];
+        if (Chords::extensionAvailable (ext, current.minor) && onExtension) onExtension (ext);
+        else pressed = {};
+    }
+    else if (pressed.ring == 5)
+    {
+        if (onStep) onStep (pressed.pos, pressed.leftHalf ? -1 : 1);
     }
     repaint();
 }
-void ChordWheel::mouseUp (const juce::MouseEvent&) { if (pressed.ring >= 0 && onRelease) onRelease(); pressed = {}; repaint(); }
+
+void ChordWheel::mouseUp (const juce::MouseEvent&)
+{
+    if (pressed.ring >= 0 && pressed.ring != 5 && pressed.ring != 2 && onRelease) onRelease();
+    pressed = {};
+    repaint();
+}
+
 void ChordWheel::mouseMove (const juce::MouseEvent& e)
 {
     auto h = hitAt (e.position);
     if (h.ring != hover.ring || h.pos != hover.pos) { hover = h; repaint(); }
     setMouseCursor (h.ring >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
 }
+
 void ChordWheel::mouseExit (const juce::MouseEvent&) { hover = {}; repaint(); }
-
-//==================================================================== ExtensionPanel
-static const int extOrder[] = { Chords::None, Chords::Add9, Chords::Maj7, Chords::Dim, Chords::Sus4, Chords::Sus2, Chords::Aug,
-                                Chords::Six, Chords::Seven, Chords::SevenSharp9, Chords::Nine, Chords::Eleven, Chords::Thirteen };
-
-juce::Rectangle<float> ExtensionPanel::cell (int i) const
-{
-    auto b = getLocalBounds().toFloat().reduced (8.0f);
-    b.removeFromTop (26.0f);
-    const float colW = b.getWidth() / 2.0f, rowH = b.getHeight() / 7.0f;
-    const int col = i < 7 ? 0 : 1, row = i < 7 ? i : i - 7;
-    return { b.getX() + colW * (float) col, b.getY() + rowH * (float) row, colW, rowH };
-}
-
-void ExtensionPanel::paint (juce::Graphics& g)
-{
-    auto b = getLocalBounds().toFloat().reduced (1.0f);
-    g.setColour (panel); g.fillRoundedRectangle (b, 14.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.07f)); g.drawRoundedRectangle (b, 14.0f, 1.0f);
-    g.setColour (dimText); g.setFont (font (10.5f, true).withExtraKerningFactor (0.18f));
-    g.drawText ("OPTIONS", b.removeFromTop (30).translated (0, 6), juce::Justification::centred);
-
-    for (int i = 0; i < 13; ++i)
-    {
-        const int ext = extOrder[i];
-        auto r = cell (i).reduced (3.0f, 3.5f);
-        const bool avail = Chords::extensionAvailable (ext, minor);
-        const bool sel = ext == selected;
-        if (sel)
-        {
-            g.setGradientFill (juce::ColourGradient (accentA, r.getX(), r.getY(), accentB, r.getRight(), r.getBottom(), false));
-            g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
-        }
-        else
-        {
-            g.setColour (panel2); g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
-        }
-        juce::String label = Chords::extensionLabel (ext);
-        if (minor && (ext == Chords::Six || ext == Chords::Seven || ext == Chords::Nine || ext == Chords::Eleven || ext == Chords::Thirteen || ext == Chords::Add9))
-            label = "m" + label.toLowerCase();
-        if (minor && ext == Chords::Maj7) label = "mMaj7";
-        if (minor && ext == Chords::None) label = "Minor";
-        if (! minor && ext == Chords::None) label = "Major";
-        g.setColour (sel ? juce::Colours::white : (avail ? text : dimText.withAlpha (0.4f)));
-        g.setFont (font (12.5f, sel));
-        g.drawText (label, r, juce::Justification::centred);
-    }
-}
-
-void ExtensionPanel::mouseDown (const juce::MouseEvent& e)
-{
-    for (int i = 0; i < 13; ++i)
-        if (cell (i).contains (e.position) && Chords::extensionAvailable (extOrder[i], minor))
-        {
-            if (onSelect) onSelect (extOrder[i]);
-            return;
-        }
-}
-void ExtensionPanel::mouseUp (const juce::MouseEvent&) { if (onRelease) onRelease(); }
 
 //==================================================================== KeyboardView
 static bool isBlackKey (int n) { const int pc = n % 12; return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10; }
@@ -582,8 +623,7 @@ VaporKeysEditor::VaporKeysEditor (VaporKeysProcessor& p)
     setLookAndFeel (&lnf);
     spec = proc.getSlot (proc.selectedSlot);
 
-    keyStep.title = "Key"; invStep.title = "Inversion"; octStep.title = "Octave"; bassStep.title = "Bass";
-    for (auto* c : std::initializer_list<juce::Component*> { &keyboard, &wheel, &extensions, &keyStep, &invStep, &octStep, &bassStep, &strip,
+    for (auto* c : std::initializer_list<juce::Component*> { &keyboard, &wheel, &strip,
                                                              &tone, &hammer, &decay, &release, &unison, &width, &room, &strum, &volume,
                                                              &playButton, &patternStep, &tempoStep, &lengthStep, &loopStep, &syncToggle })
         addAndMakeVisible (c);
@@ -601,28 +641,31 @@ VaporKeysEditor::VaporKeysEditor (VaporKeysProcessor& p)
     wheel.onRelease = [this] { proc.uiChordOff(); };
     wheel.onCentre  = [this] { proc.uiChordOn (spec, 0.75f, true); };
 
-    extensions.onSelect = [this] (int ext)
+    wheel.onExtension = [this] (int ext)
     {
         spec.ext = (ext == spec.ext) ? Chords::None : ext;
         commit (false);
     };
-    extensions.onRelease = [this] { proc.uiChordOff(); };
-
-    keyStep.onStep = [this] (int d)
+    wheel.onStep = [this] (int which, int d)
     {
-        auto* param = proc.apvts.getParameter ("key");
-        const int k = ((getKey() + d * 7) % 12 + 12) % 12;   // step around the circle of fifths
-        param->setValueNotifyingHost (param->convertTo0to1 ((float) k));
-        float target = (float) (Chords::circlePosition (k) * 30);
-        float cur = wheel.getProperties().getWithDefault ("rot", 0.0f);
-        float delta = std::fmod (target - cur + 540.0f, 360.0f) - 180.0f;
-        wheel.getProperties().set ("rot", cur + delta);
-        wheel.setRotationTarget (cur + delta);
-        refresh();
+        if (which == 0)
+        {
+            auto* param = proc.apvts.getParameter ("key");
+            const int k = ((getKey() + d * 7) % 12 + 12) % 12;   // step around the circle of fifths
+            param->setValueNotifyingHost (param->convertTo0to1 ((float) k));
+            const float target = (float) (Chords::circlePosition (k) * 30);
+            const float cur = wheel.getProperties().getWithDefault ("rot", 0.0f);
+            const float delta = std::fmod (target - cur + 540.0f, 360.0f) - 180.0f;
+            wheel.getProperties().set ("rot", cur + delta);
+            wheel.setRotationTarget (cur + delta);
+            refresh();
+            return;
+        }
+        if (which == 1) spec.inversion = ((spec.inversion + d) % Chords::NumInversions + Chords::NumInversions) % Chords::NumInversions;
+        if (which == 2) spec.octave = juce::jlimit (-1, 2, spec.octave + d);
+        if (which == 3) spec.bass = spec.bass + d > 11 ? -2 : (spec.bass + d < -2 ? 11 : spec.bass + d);
+        commit (true);
     };
-    invStep.onStep  = [this] (int d) { spec.inversion = ((spec.inversion + d) % Chords::NumInversions + Chords::NumInversions) % Chords::NumInversions; commit (true); };
-    octStep.onStep  = [this] (int d) { spec.octave = juce::jlimit (-1, 2, spec.octave + d); commit (true); };
-    bassStep.onStep = [this] (int d) { spec.bass = spec.bass + d > 11 ? -2 : (spec.bass + d < -2 ? 11 : spec.bass + d); commit (true); };
 
     strip.onPress = [this] (int i)
     {
@@ -666,17 +709,16 @@ void VaporKeysEditor::refresh()
     wheel.key = getKey();
     wheel.current = spec; wheel.hasCurrent = true;
     wheel.centreName = Chords::name (spec);
-    extensions.selected = spec.ext; extensions.minor = spec.minor;
-    keyStep.value  = juce::String (Chords::noteName (getKey())) + " / " + Chords::noteName ((getKey() + 9) % 12) + "m";
-    invStep.value  = Chords::inversionLabel (spec.inversion);
-    octStep.value  = (spec.octave > 0 ? "+" : "") + juce::String (spec.octave);
-    bassStep.value = spec.bass == Chords::bassOff ? juce::String ("Off") : spec.bass == Chords::bassRoot ? juce::String ("Root")
+    wheel.leftValues[0] = juce::String (Chords::noteName (getKey())) + " / " + Chords::noteName ((getKey() + 9) % 12) + "m";
+    wheel.leftValues[1] = Chords::inversionLabel (spec.inversion);
+    wheel.leftValues[2] = (spec.octave > 0 ? "+" : "") + juce::String (spec.octave);
+    wheel.leftValues[3] = spec.bass == Chords::bassOff ? juce::String ("Off") : spec.bass == Chords::bassRoot ? juce::String ("Root")
                                                   : "/" + juce::String (Chords::noteName (spec.bass));
     for (int i = 0; i < VaporKeysProcessor::numSlots; ++i) strip.names[(size_t) i] = Chords::name (proc.getSlot (i));
     strip.selected = proc.selectedSlot;
     strip.triggerOn = proc.apvts.getRawParameterValue ("trigger")->load() > 0.5f;
     keyboard.triggerZone = strip.triggerOn;
-    for (auto* c : std::initializer_list<juce::Component*> { &wheel, &extensions, &keyStep, &invStep, &octStep, &bassStep, &strip, &keyboard }) c->repaint();
+    for (auto* c : std::initializer_list<juce::Component*> { &wheel, &strip, &keyboard }) c->repaint();
 }
 
 void VaporKeysEditor::timerCallback()
@@ -766,12 +808,7 @@ void VaporKeysEditor::resized()
     keyboard.setBounds (20, 64, 1000, 100);
 
     const int top = 178;
-    auto col = juce::Rectangle<int> (20, top, 150, 382);
-    const int sh = 74, gap = (382 - 4 * sh) / 3;
-    for (auto* s : { &keyStep, &invStep, &octStep, &bassStep }) { s->setBounds (col.removeFromTop (sh)); col.removeFromTop (gap); }
-
-    wheel.setBounds (180, top, 382, 382);
-    extensions.setBounds (572, top, 144, 382);
+    wheel.setBounds (20, top, 696, 382);
 
     auto knobs = juce::Rectangle<int> (726, top + 30, 294, 352).reduced (6, 4);
     const int kw = knobs.getWidth() / 3, kh = knobs.getHeight() / 3;

@@ -34,21 +34,14 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
 };
 
-// "<  value  >" stepper card
-class Stepper : public juce::Component
-{
-public:
-    std::function<void (int delta)> onStep;
-    juce::String title, value;
-    void paint (juce::Graphics&) override;
-    void mouseDown (const juce::MouseEvent&) override;
-};
-
 class ChordWheel : public juce::Component
 {
 public:
     std::function<void (int root, bool minor)> onPress;
     std::function<void()> onRelease, onCentre;
+    std::function<void (int ext)> onExtension;            // option arcs on the right
+    std::function<void (int which, int delta)> onStep;    // 0 key, 1 inversion, 2 octave, 3 bass (left arc)
+    std::array<juce::String, 4> leftValues;
     int key = 0;
     Chords::Spec current;
     bool hasCurrent = false;
@@ -61,24 +54,13 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
 private:
-    struct Hit { int ring = -1, pos = -1; };   // ring 0 = major, 1 = minor, 2 = centre
+    // ring 0 = major, 1 = minor, 2 = centre, 3 = options, 4 = more options, 5 = left settings
+    struct Hit { int ring = -1, pos = -1; bool leftHalf = false; };
+    struct Geo { juce::Point<float> c; float R, scale; };
+    Geo geo() const;
     Hit hitAt (juce::Point<float>) const;
     Hit hover, pressed;
     float rotation = 0.0f, rotationTarget = 0.0f;
-};
-
-class ExtensionPanel : public juce::Component
-{
-public:
-    std::function<void (int ext)> onSelect;
-    int selected = 0;
-    bool minor = false;
-    void paint (juce::Graphics&) override;
-    void mouseDown (const juce::MouseEvent&) override;
-    void mouseUp (const juce::MouseEvent&) override;
-    std::function<void()> onRelease;
-private:
-    juce::Rectangle<float> cell (int i) const;
 };
 
 class KeyboardView : public juce::Component
@@ -183,8 +165,6 @@ private:
     VKLookAndFeel lnf;
     KeyboardView keyboard;
     ChordWheel wheel;
-    ExtensionPanel extensions;
-    Stepper keyStep, invStep, octStep, bassStep;
     SlotStrip strip;
     PlayButton playButton;
     ParamStepper patternStep, tempoStep, lengthStep, loopStep;

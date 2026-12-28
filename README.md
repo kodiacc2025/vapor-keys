@@ -10,9 +10,10 @@ Klavier-Instrument (AU / VST3 / Standalone) mit eigenem, physikalisch modelliert
 - Das Rad dreht sich zur eingestellten **Tonart** (Key). Die leitereigenen Akkorde (IV–I–V / ii–vi–iii) sind hervorgehoben.
 - **Klick auf einen Akkord** = spielen (solange die Maus gedrückt ist) und in den gewählten Slot schreiben.
 - **Klick auf die Mitte** = aktuellen Akkord nochmal anhören.
-- **Options** sind Erweiterungen des gewählten Akkords, keine eigenen Akkorde:
-  Add9, Maj7, Dim, Sus4, Sus2, Aug, 6, 7, 7#9, 9, 11, 13 (bei Moll automatisch madd9, mMaj7, m7, m9 …).
-  Nochmal klicken = zurück zum Dreiklang.
+- **Options** hängen als Bögen direkt rechts am Rad und sind Erweiterungen des gewählten Akkords, keine eigenen Akkorde.
+  Innerer Bogen: Dur/Moll, 7, Maj7, Add9, Sus4, Dim, Aug. Äußerer Bogen („More“): 6, 9, 11, 13, 7#9, Sus2
+  (bei Moll automatisch m7, mMaj7, madd9, m9 …). Nochmal klicken = zurück zum Dreiklang.
+- **Links am Rad:** Key, Inversion, Octave und Bass. Linke Hälfte eines Felds = zurück, rechte Hälfte = weiter.
 - **Inversion:** Auto (Voice-Leading: Stimmen springen so wenig wie möglich), Grundstellung, 1./2./3. Umkehrung.
 - **Octave:** −1 … +2. **Bass:** Off, Root oder ein beliebiger Slash-Bass (z. B. C#m/D#).
 

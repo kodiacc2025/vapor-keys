@@ -214,6 +214,7 @@ int main()
         p.prepareToPlay (sr, block);
         Chords::Spec s; s.root = 1; s.minor = true; s.bass = 3;  // C#m/D#
         p.setSlot (2, s); p.selectedSlot = 2;
+        { Chords::Spec a = p.getSlot (0); a.ext = Chords::Add9; p.setSlot (0, a); }
         p.apvts.getParameter ("key")->setValueNotifyingHost (p.apvts.getParameter ("key")->convertTo0to1 (4.0f)); // E
         std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
         p.apvts.getParameter ("play")->setValueNotifyingHost (1.0f);
